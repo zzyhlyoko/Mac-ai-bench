@@ -10,6 +10,8 @@ Counting
 - Bandwidth: GPU kernels on unified memory. There is no separate VRAM copy.
   Read counts bytes loaded, write counts bytes stored, both-directions
   counts loads plus stores. GB/s uses 1e9 bytes.
+- SSD to memory: one sequential read of a modest file with the page cache
+  bypassed. The file is written once and removed afterwards.
 - Vector register rate: the op runs many times on values held in registers.
   Launch overhead is removed by subtracting a short trip count from a long
   one. Extra arithmetic used only to keep values finite is not counted, so
@@ -27,11 +29,17 @@ Run from any working directory. See README.md next to this file.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import fcntl
 import gc
 import importlib.metadata
 import json
+import mmap
+import os
 import platform
+import plistlib
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -50,17 +58,59 @@ def median(values):
     return ordered[len(ordered) // 2]
 
 
+def trimmed_mean(values):
+    """Drop the smallest and largest sample, then average the rest."""
+    ordered = sorted(values)
+    if len(ordered) < 3:
+        return sum(ordered) / len(ordered)
+    kept = ordered[1:-1]
+    return sum(kept) / len(kept)
+
+
 def sysctl(name):
-    return subprocess.check_output(["sysctl", "-n", name], text=True).strip()
+    return subprocess.check_output(
+        ["sysctl", "-n", name],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+
+
+def _sysctl_int(name):
+    return int(sysctl(name))
 
 
 def machine_info():
     info = mx.device_info()
-    mem = int(sysctl("hw.memsize"))
+    clusters = []
+    for index in range(8):
+        try:
+            name = sysctl(f"hw.perflevel{index}.name")
+            cores = _sysctl_int(f"hw.perflevel{index}.physicalcpu")
+        except (subprocess.CalledProcessError, ValueError):
+            break
+        if not name:
+            break
+        clusters.append({"name": name, "physical_cores": cores})
+    gpu_cores = None
+    gpu_name = info.get("device_name")
+    try:
+        raw = subprocess.check_output(
+            ["system_profiler", "-json", "SPDisplaysDataType"],
+            text=True,
+        )
+        display = json.loads(raw)["SPDisplaysDataType"][0]
+        gpu_cores = int(display["sppci_cores"])
+        gpu_name = display.get("sppci_model") or gpu_name
+    except (subprocess.CalledProcessError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        pass
     return {
         "model": sysctl("machdep.cpu.brand_string"),
-        "memory_bytes": mem,
-        "gpu": info.get("device_name"),
+        "cpu_physical_cores": _sysctl_int("hw.physicalcpu"),
+        "cpu_logical_cores": _sysctl_int("hw.ncpu"),
+        "cpu_clusters": clusters,
+        "memory_bytes": _sysctl_int("hw.memsize"),
+        "gpu": gpu_name,
+        "gpu_cores": gpu_cores,
         "gpu_architecture": info.get("architecture"),
         "gpu_max_buffer_bytes": info.get("max_buffer_length"),
         "gpu_recommended_working_set_bytes": info.get(
@@ -69,6 +119,15 @@ def machine_info():
         "python": platform.python_version(),
         "mlx": importlib.metadata.version("mlx"),
     }
+
+
+def cpu_config_text(info):
+    parts = [f"{item['physical_cores']} {item['name']}" for item in info["cpu_clusters"]]
+    detail = " + ".join(parts)
+    total = info["cpu_physical_cores"]
+    if detail:
+        return f"{total} 核（{detail}）"
+    return f"{total} 核"
 
 
 def sync_samples(fn, iters, warmup, repeats):
@@ -341,12 +400,13 @@ def gemm_case(dtype, m, n, k, warmup, repeats):
         "m": m,
         "n": n,
         "k": k,
-        "seconds": median(samples),
+        "seconds": trimmed_mean(samples),
         "seconds_min": min(samples),
         "seconds_max": max(samples),
-        "tflops": median(rates),
+        "tflops": trimmed_mean(rates),
         "tflops_min": min(rates),
         "tflops_max": max(rates),
+        "tflops_samples": rates,
         "ops_per_mac": OPS_PER_MAC,
     }
     release()
@@ -381,8 +441,9 @@ def quant_case(bits, group, m, n, k, warmup, repeats):
         "m": m,
         "n": n,
         "k": k,
-        "seconds": median(samples),
-        "tflops": median(rates),
+        "seconds": trimmed_mean(samples),
+        "tflops": trimmed_mean(rates),
+        "tflops_samples": rates,
         "tflops_min": min(rates),
         "tflops_max": max(rates),
         "ops_per_mac": OPS_PER_MAC,
@@ -409,7 +470,7 @@ def bandwidth(nbytes, warmup, repeats, quick):
     reader = metal("bw_read", READ_SOURCE, ["src"], ["out"])
     writer = metal("bw_write", WRITE_SOURCE, ["seed"], ["dst"])
     copier = metal("bw_copy", COPY_SOURCE, ["src"], ["dst"])
-    iters = 2 if quick else 8
+    iters = 1
     rows = []
 
     def record(kind, method, threads, samples, counted_bytes):
@@ -419,14 +480,15 @@ def bandwidth(nbytes, warmup, repeats, quick):
             "method": method,
             "threads": threads,
             "bytes": counted_bytes,
-            "seconds": median(samples),
-            "gbps": median(rates),
+            "seconds": trimmed_mean(samples),
+            "gbps": trimmed_mean(rates),
+            "gbps_samples": rates,
             "gbps_min": min(rates),
             "gbps_max": max(rates),
         }
         rows.append(row)
         print(
-            f"  {kind:6} {method:16} threads={threads:<8} {median(rates):7.1f} GB/s",
+            f"  {kind:6} {method:16} threads={threads:<8} {trimmed_mean(rates):7.1f} GB/s",
             flush=True,
         )
 
@@ -546,7 +608,7 @@ def streaming_vector(n, warmup, repeats):
     rows = []
     for name, shape, fn, nbytes, nops in specs:
         samples = sync_samples(fn, iters=1, warmup=warmup, repeats=repeats)
-        seconds = median(samples)
+        seconds = trimmed_mean(samples)
         row = {
             "op": name,
             "shape": shape,
@@ -582,8 +644,7 @@ def two_point(kernel, src, threads, out_dtype, n0, n1, repeats):
             [out_dtype],
         )[0]
 
-    for _ in range(2):
-        mx.eval(once(long))
+    mx.eval(once(long))
     mx.synchronize()
     sample = once(long)
     mx.eval(sample)
@@ -596,7 +657,7 @@ def two_point(kernel, src, threads, out_dtype, n0, n1, repeats):
             mx.eval(once(niter))
             mx.synchronize()
             samples.append(time.perf_counter() - start)
-        return median(samples)
+        return trimmed_mean(samples)
 
     return measure(short), measure(long), finite
 
@@ -721,6 +782,106 @@ def register_vector(threads_choices, repeats):
     return rows
 
 
+# One modest file. Writes happen once; timed work is sequential read.
+SSD_BYTES = 256 * 1024 * 1024
+SSD_CHUNK = 4 * 1024 * 1024
+F_NOCACHE = 48
+
+
+def _disk_description(path):
+    try:
+        df = subprocess.check_output(["df", "-P", path], text=True).splitlines()[1].split()
+        device = df[0]
+        plist = subprocess.check_output(["diskutil", "info", "-plist", device])
+        info = plistlib.loads(plist)
+    except (subprocess.CalledProcessError, IndexError, plistlib.InvalidFileException):
+        return {"path": str(path)}
+    whole = info.get("ParentWholeDisk") or device
+    media = {}
+    try:
+        media = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", whole]))
+    except (subprocess.CalledProcessError, plistlib.InvalidFileException):
+        media = info
+    return {
+        "path": str(path),
+        "device": device,
+        "volume_name": info.get("VolumeName"),
+        "media_name": media.get("MediaName") or info.get("MediaName"),
+        "solid_state": bool(media.get("SolidState") or info.get("SolidState")),
+        "internal": bool(media.get("Internal") or info.get("Internal")),
+        "protocol": media.get("BusProtocol") or info.get("BusProtocol"),
+        "size_bytes": media.get("TotalSize") or info.get("TotalSize"),
+    }
+
+
+def ssd_to_memory(nbytes, warmup, repeats, directory):
+    if nbytes % SSD_CHUNK or SSD_CHUNK % 4096:
+        raise RuntimeError("SSD size must be a multiple of the 4 MiB chunk")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+    libc.pread.restype = ctypes.c_ssize_t
+    libc.pwrite.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+    libc.pwrite.restype = ctypes.c_ssize_t
+    buf = mmap.mmap(-1, SSD_CHUNK)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    pattern = os.urandom(SSD_CHUNK)
+    buf[:] = pattern
+    fd, path = tempfile.mkstemp(prefix=".ssd-read-", dir=directory)
+    try:
+        os.ftruncate(fd, nbytes)
+        fcntl.fcntl(fd, F_NOCACHE, 1)
+        offset = 0
+        while offset < nbytes:
+            written = libc.pwrite(fd, ptr, SSD_CHUNK, offset)
+            if written != SSD_CHUNK:
+                err = ctypes.get_errno()
+                raise OSError(err, f"SSD write failed at {offset}: {written}")
+            offset += SSD_CHUNK
+        os.fsync(fd)
+
+        def read_once():
+            offset = 0
+            while offset < nbytes:
+                got = libc.pread(fd, ptr, SSD_CHUNK, offset)
+                if got != SSD_CHUNK:
+                    err = ctypes.get_errno()
+                    raise OSError(err, f"SSD read failed at {offset}: {got}")
+                offset += got
+            return buf[0]
+
+        for _ in range(warmup):
+            read_once()
+        samples = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            read_once()
+            samples.append(time.perf_counter() - start)
+        # Keep the last byte live so the reads cannot be skipped.
+        checksum = buf[0]
+    finally:
+        os.close(fd)
+        os.remove(path)
+    rates = [nbytes / t / GB for t in samples]
+    disk = _disk_description(directory)
+    return {
+        "direction": "ssd_to_memory",
+        "bytes": nbytes,
+        "chunk_bytes": SSD_CHUNK,
+        "bytes_written": nbytes,
+        "reads": warmup + repeats,
+        "warmup": warmup,
+        "repeats": repeats,
+        "seconds": trimmed_mean(samples),
+        "gbps": trimmed_mean(rates),
+        "gbps_min": min(rates),
+        "gbps_max": max(rates),
+        "gbps_samples": rates,
+        "checksum": checksum,
+        "cache": "F_NOCACHE",
+        "disk": disk,
+    }
+
+
 def fmt_bytes(n):
     if n >= GIB and n % GIB == 0:
         return f"{n // GIB} GiB"
@@ -733,12 +894,17 @@ def print_report(payload):
     info = payload["machine"]
     print(flush=True)
     print("算力 bench", flush=True)
-    print(f"机型        {info['model']}", flush=True)
-    print(f"内存        {fmt_bytes(info['memory_bytes'])}（统一内存）", flush=True)
+    print(f"CPU         {info['model']}", flush=True)
+    print(f"CPU 配置    {cpu_config_text(info)}", flush=True)
+    gpu_cores = info.get("gpu_cores")
+    gpu_config = f"{gpu_cores} 核" if gpu_cores else "核数未知"
     print(f"GPU         {info['gpu']}  {info['gpu_architecture']}", flush=True)
+    print(f"GPU 配置    {gpu_config}", flush=True)
+    print(f"内存        {fmt_bytes(info['memory_bytes'])}（统一内存）", flush=True)
     print(f"Python      {info['python']}", flush=True)
     print(f"mlx         {info['mlx']}", flush=True)
     print("计数        矩阵 MAC 一次算 2 个 op", flush=True)
+    print("汇总        预热 1 次，测量 5 次，去掉最大和最小后取均值", flush=True)
     print(flush=True)
 
     for key, title in (("fp16", "半精度 fp16 矩阵"), ("bf16", "bf16 矩阵")):
@@ -793,6 +959,35 @@ def print_report(payload):
             )
     print(flush=True)
 
+    ssd = payload["ssd_to_memory"]
+    disk = ssd["disk"]
+    disk_bits = []
+    if disk.get("media_name"):
+        disk_bits.append(str(disk["media_name"]))
+    if disk.get("protocol"):
+        disk_bits.append(str(disk["protocol"]))
+    if disk.get("internal"):
+        disk_bits.append("内置")
+    if disk.get("solid_state"):
+        disk_bits.append("固态")
+    where = "，".join(disk_bits) if disk_bits else disk.get("device", "")
+    print(
+        f"SSD → 内存  顺序读 {fmt_bytes(ssd['bytes'])}，绕过页缓存，GB/s = 1e9 字节/秒",
+        flush=True,
+    )
+    print(
+        f"  只写入一次 {fmt_bytes(ssd['bytes_written'])}，随后读 {ssd['reads']} 次"
+        f"（预热 {ssd['warmup']} 次，测量 {ssd['repeats']} 次）",
+        flush=True,
+    )
+    print(f"  磁盘        {where}", flush=True)
+    print(
+        f"  读取        {ssd['gbps']:7.1f} GB/s"
+        f"  ({ssd['gbps_min']:.1f}–{ssd['gbps_max']:.1f})",
+        flush=True,
+    )
+    print(flush=True)
+
     print(f"向量流式  fp16，元素数 {payload['stream_elements']}", flush=True)
     print("  大数组走一遍。归约和 cast 通常顶在带宽上。", flush=True)
     for row in payload["stream"]:
@@ -829,7 +1024,12 @@ def main():
         raise SystemExit("Metal is not available")
     mx.random.seed(0)
     info = machine_info()
-    print(f"{info['model']}  {fmt_bytes(info['memory_bytes'])}  mlx {info['mlx']}", flush=True)
+    print(
+        f"{info['model']}  {cpu_config_text(info)}  "
+        f"GPU {info.get('gpu_cores') or '?'} 核  "
+        f"{fmt_bytes(info['memory_bytes'])}  mlx {info['mlx']}",
+        flush=True,
+    )
     print("检查 kernel", flush=True)
     check_qmm()
     check_bandwidth_kernels()
@@ -852,7 +1052,7 @@ def main():
         groups = (32, 64, 128)
         nbytes = 1 << 30
         stream_n = 1 << 29
-        warmup, repeats = 2, 5
+        warmup, repeats = 1, 5
         threads_choices = [256 * 1024, 256 * 4096]
 
     gemm_rows = {}
@@ -882,6 +1082,13 @@ def main():
 
     print("带宽", flush=True)
     bandwidth_rows = bandwidth(nbytes, warmup, repeats, args.quick)
+    ssd_bytes = 32 * 1024 * 1024 if args.quick else SSD_BYTES
+    print(f"SSD → 内存  {fmt_bytes(ssd_bytes)}", flush=True)
+    ssd_row = ssd_to_memory(ssd_bytes, warmup, repeats, HERE)
+    print(
+        f"  {ssd_row['gbps']:.1f} GB/s  写入一次 {fmt_bytes(ssd_row['bytes_written'])}",
+        flush=True,
+    )
     print("向量流式", flush=True)
     stream_rows = streaming_vector(stream_n, warmup, repeats)
     print("向量寄存器", flush=True)
@@ -902,6 +1109,7 @@ def main():
         "bandwidth_bytes": nbytes,
         "bandwidth": bandwidth_rows,
         "bandwidth_best": best_by_kind(bandwidth_rows),
+        "ssd_to_memory": ssd_row,
         "stream_elements": stream_n,
         "stream": stream_rows,
         "register": register_rows,

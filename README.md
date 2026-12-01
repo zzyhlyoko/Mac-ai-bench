@@ -1,11 +1,14 @@
 # 算力评测
 
-用 MLX 在 Apple 芯片的 Mac 上测四件事：
+用 MLX 在 Apple 芯片的 Mac 上测这些项目：
 
 1. fp16 和 bf16 的矩阵乘算力
 2. int8、int4 权重量化矩阵乘的算力
 3. GPU 读写统一内存的带宽：单向读、单向写、双向
-4. 向量运算：reduce sum、reduce max、exp、fp16→fp32 cast、div、reciprocal
+4. SSD 到内存的顺序读带宽
+5. 向量运算：reduce sum、reduce max、exp、fp16→fp32 cast、div、reciprocal
+
+每次报告都带 CPU 型号、CPU 核配置和 GPU 核数。这些从本机 `sysctl` 和 `system_profiler` 读取，不写死某一块芯片。
 
 只需要这一个脚本：`compute_bench.py`。它不下载模型，也不依赖本仓库的其它文件。把 `compute_bench.py` 和本说明一起拷走即可。
 
@@ -63,7 +66,7 @@ python compute_bench.py
 python /path/to/compute_bench.py
 ```
 
-正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、带宽、向量流式和向量寄存器，最后在终端打出报告，并写入 `results/compute_bench.json`。换输出位置：
+正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、内存带宽、SSD 读带宽、向量流式和向量寄存器，最后在终端打出报告，并写入 `results/compute_bench.json`。换输出位置：
 
 ```bash
 python compute_bench.py --output /path/to/result.json
@@ -91,75 +94,72 @@ python compute_bench.py --quick
 TFLOPS = 2 × M × N × K / 秒 / 1e12
 ```
 
-int8 和 int4 同样按 `2 × M × N × K` 计，单位写成 TOPS。这是 MLX 的 affine 权重量化矩阵乘：权重是 int，激活保持 fp16，kernel 里的反量化时间也算在内。group 会试 32、64、128，形状从 4096³ 到 8192³。报告里的「最佳」是这些组合里的中位数最高者。
+int8 和 int4 同样按 `2 × M × N × K` 计，单位写成 TOPS。这是 MLX 的 affine 权重量化矩阵乘：权重是 int，激活保持 fp16，kernel 里的反量化时间也算在内。group 会试 32、64、128，形状从 4096³ 到 8192³。报告里的「最佳」是这些组合里，去掉最大最小后的均值最高者。
 
-带宽的 `GB/s` 按 10⁹ 字节。工作集是 1 GiB。单向读只计加载，单向写只计存储，双向把读和写加在一起。本机是统一内存，测的是 GPU 访问这块内存，不是往独立显存拷贝。每种方向会试几种写法，箭头 `←` 标出该方向最快的一种。
+带宽的 `GB/s` 按 10⁹ 字节。内存工作集是 1 GiB。单向读只计加载，单向写只计存储，双向把读和写加在一起。本机是统一内存，测的是 GPU 访问这块内存，不是往独立显存拷贝。每种方向会试几种写法，箭头 `←` 标出该方向最快的一种。
+
+SSD 到内存只做顺序读。正式测试在脚本所在的磁盘上写一次 256 MiB 的不可压缩数据，用 `F_NOCACHE` 绕过页缓存，预热读 1 次，再读 5 次。测完立即删掉这个文件。不要把文件加大到几个 GiB，也不要循环写。固态盘的写入寿命有限，读对寿命的消耗小得多。
 
 向量有两列，不要混用：
 
 - 流式：一个大 fp16 数组走一遍。归约和 cast 通常顶在带宽上。
 - 寄存器：数据留在寄存器里重复算，用长短两次迭代的时间差去掉启动开销。reduce 的这一列是加法或 max 指令的吞吐，不是把整个数组归约一遍的速度。exp、div、cast 的循环里有少量附加运算，那些运算不计入 Gop，所以这三项偏保守。
 
-终端里每个主数字是重复测量的中位数，括号是最低到最高。
+终端里每个主数字是 5 次测量去掉最大和最小后的均值，括号是这 5 次里的最低和最高。报告开头固定有 CPU 型号、CPU 核配置和 GPU 核数。
 
 ## 示范报告
 
-下面是 Apple M5 Pro、64 GiB、mlx 0.32.4 上的结果，用来对照输出长什么样。fp16、int8、int4、带宽和向量来自 2026-11-20 20:26（上海时间）的同一次完整运行。bf16 是脚本加上该项目后另一次稳态测量；那一轮里同形状的 fp16 是 31.14 TFLOPS。完整脚本现在会在同一次运行里测 fp16 和 bf16。
+下面是 2026-12-02 00:38（上海时间）、Apple M5 Pro、mlx 0.32.5 上的一轮。汇总方式是预热 1 次、测量 5 次、去掉最大和最小后取均值。括号是这 5 次的最低和最高。
 
 ```text
 算力 bench
-机型        Apple M5 Pro
-内存        64 GiB（统一内存）
+CPU         Apple M5 Pro
+CPU 配置    18 核（6 Super + 12 Performance）
 GPU         Apple M5 Pro  applegpu_g17s
+GPU 配置    20 核
+内存        64 GiB（统一内存）
 Python      3.12.10
-mlx         0.32.4
+mlx         0.32.5
 计数        矩阵 MAC 一次算 2 个 op
+汇总        预热 1 次，测量 5 次，去掉最大和最小后取均值
 
 半精度 fp16 矩阵
-  4096x4096x4096       4.63 ms    29.72 TFLOPS  (29.14–30.32)
-  5120x5120x5120       8.90 ms    30.16 TFLOPS  (30.04–30.35)
-  6144x6144x6144      15.31 ms    30.30 TFLOPS  (30.14–30.61)
-  7168x7168x7168      24.33 ms    30.28 TFLOPS  (30.18–30.40)
-  8192x8192x8192      36.92 ms    29.78 TFLOPS  (29.52–29.83)
-  最佳 30.30 TFLOPS  形状 6144x6144x6144
+  最佳 31.02 TFLOPS  形状 6144x6144x6144  (30.96–31.10)
 
 bf16 矩阵
-  4096x4096x4096       4.55 ms    30.20 TFLOPS  (30.09–30.39)
-  5120x5120x5120       8.76 ms    30.64 TFLOPS  (30.39–30.90)
-  6144x6144x6144      14.94 ms    31.06 TFLOPS  (30.90–31.14)
-  7168x7168x7168      23.79 ms    30.96 TFLOPS  (30.78–31.14)
-  8192x8192x8192      35.46 ms    31.01 TFLOPS  (30.98–31.04)
-  最佳 31.06 TFLOPS  形状 6144x6144x6144
+  最佳 31.04 TFLOPS  形状 6144x6144x6144  (30.98–31.09)
 
 int8 量化矩阵乘（激活 fp16，affine，1 MAC = 2 op）
-  最佳 27.04 TOPS  gs=128  形状 8192x8192x8192  (26.96–27.16)
+  最佳 32.17 TOPS  gs=64  形状 8192x8192x8192
 
 int4 量化矩阵乘（激活 fp16，affine，1 MAC = 2 op）
-  最佳 28.90 TOPS  gs=128  形状 6144x6144x6144  (28.58–29.08)
+  最佳 31.98 TOPS  gs=64  形状 8192x8192x8192
 
 主存带宽  工作集 1 GiB，GB/s = 1e9 字节/秒
-  单向读只计加载，单向写只计存储，双向计读+写。
-  单向读  mx.sum             275.4 GB/s  (273.3–276.5)  ←
-  单向写  float4 store       223.1 GB/s  (217.6–228.7)  ←
-  双向   x + scalar         265.2 GB/s  (258.1–266.4)  ←
+  单向读  mx.sum             280.1 GB/s  (268.7–288.0)  ←
+  单向写  float4 store       222.5 GB/s  (211.1–230.2)  ←
+  双向   x + scalar         268.0 GB/s  (265.3–270.1)  ←
+
+SSD → 内存  顺序读 0.25 GiB，绕过页缓存
+  只写入一次 0.25 GiB，随后读 6 次（预热 1 次，测量 5 次）
+  磁盘        APPLE SSD AP1024Z，Apple Fabric，内置，固态
+  读取            6.4 GB/s  (3.3–9.8)
 
 向量流式  fp16，元素数 536870912
-  reduce_sum       full          138.5 Gop/s    276.9 GB/s
-  reduce_max       full          136.8 Gop/s    273.5 GB/s
-  exp              full           66.3 Gop/s    265.1 GB/s
-  cast_fp16_fp32   full           38.0 Gop/s    228.2 GB/s
-  div              full           45.1 Gop/s    270.3 GB/s
-  reciprocal       full           66.3 Gop/s    265.1 GB/s
-  reduce_sum       rows_4096     141.3 Gop/s    282.7 GB/s
-  reduce_max       rows_4096     141.0 Gop/s    282.0 GB/s
+  reduce_sum       full          139.2 Gop/s    278.5 GB/s
+  reduce_max       full          138.1 Gop/s    276.3 GB/s
+  exp              full           67.3 Gop/s    269.2 GB/s
+  cast_fp16_fp32   full           41.0 Gop/s    246.3 GB/s
+  div              full           44.1 Gop/s    264.6 GB/s
+  reciprocal       full           66.5 Gop/s    266.1 GB/s
 
-向量寄存器算力  用长短两次迭代的时间差，去掉启动开销
-  exp              1897.3 Gop/s
-  div              1409.4 Gop/s
-  reciprocal       2046.7 Gop/s
-  reduce_sum       4329.8 Gop/s
-  reduce_max       1303.0 Gop/s
-  cast_fp16_fp32   2312.1 Gop/s
+向量寄存器算力
+  exp              1918.3 Gop/s
+  div              1424.9 Gop/s
+  reciprocal       2069.8 Gop/s
+  reduce_sum       4372.4 Gop/s
+  reduce_max       1324.6 Gop/s
+  cast_fp16_fp32   2349.8 Gop/s
 
 停止原因    全部完成
 ```
