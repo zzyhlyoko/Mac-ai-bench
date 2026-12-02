@@ -3,10 +3,11 @@
 用 MLX 在 Apple 芯片的 Mac 上测这些项目：
 
 1. fp16 和 bf16 的矩阵乘算力
-2. int8、int4 权重量化矩阵乘的算力
-3. GPU 读写统一内存的带宽：单向读、单向写、双向
-4. SSD 到内存的顺序读带宽
-5. 向量运算：reduce sum、reduce max、exp、fp16→fp32 cast、div、reciprocal
+2. int8、int4 权重量化矩阵乘的算力（激活仍是 fp16，kernel 内反量化）
+3. W8A8 原生整数矩阵乘算力（INT8×INT8→INT32，中间不反量化；需 Apple M5+ / Metal 4）
+4. GPU 读写统一内存的带宽：单向读、单向写、双向
+5. SSD 到内存的顺序读带宽
+6. 向量运算：reduce sum、reduce max、exp、fp16→fp32 cast、div、reciprocal
 
 每次报告都带 CPU 型号、CPU 核配置和 GPU 核数。这些从本机 `sysctl` 和 `system_profiler` 读取，不写死某一块芯片。
 
@@ -66,7 +67,7 @@ python compute_bench.py
 python /path/to/compute_bench.py
 ```
 
-正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、内存带宽、SSD 读带宽、向量流式和向量寄存器，最后在终端打出报告，并写入 `results/compute_bench.json`。换输出位置：
+正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、W8A8（M5+）、内存带宽、SSD 读带宽、向量流式和向量寄存器，最后在终端打出报告，并写入 `results/compute_bench.json`。换输出位置：
 
 ```bash
 python compute_bench.py --output /path/to/result.json
@@ -96,6 +97,8 @@ TFLOPS = 2 × M × N × K / 秒 / 1e12
 
 int8 和 int4 同样按 `2 × M × N × K` 计，单位写成 TOPS。这是 MLX 的 affine 权重量化矩阵乘：权重是 int，激活保持 fp16，kernel 里的反量化时间也算在内。group 会试 32、64、128，形状从 4096³ 到 8192³。报告里的「最佳」是这些组合里，去掉最大最小后的均值最高者。
 
+W8A8 也按 `2 × M × N × K` 计成 TOPS，但路径不同：权重和激活都是 int8，累加到 int32，**中间不发生反量化**。它走 Metal Performance Primitives 的 `matmul2d`（`int8×int8→int32`），由旁边的 `native_int_gemm_bench.mm` + `kernels/w8a8_int32.metal` 编译后调用；计时用 GPU command buffer 时间戳。只在 Apple M5+ 上跑；更老的芯片会在报告里写明跳过原因。形状与 fp16 相同（4096³–8192³）。
+
 带宽的 `GB/s` 按 10⁹ 字节。内存工作集是 1 GiB。单向读只计加载，单向写只计存储，双向把读和写加在一起。本机是统一内存，测的是 GPU 访问这块内存，不是往独立显存拷贝。每种方向会试几种写法，箭头 `←` 标出该方向最快的一种。
 
 SSD 到内存只做顺序读。正式测试在脚本所在的磁盘上写一次 256 MiB 的不可压缩数据，用 `F_NOCACHE` 绕过页缓存，预热读 1 次，再读 5 次。测完立即删掉这个文件。不要把文件加大到几个 GiB，也不要循环写。固态盘的写入寿命有限，读对寿命的消耗小得多。
@@ -109,7 +112,7 @@ SSD 到内存只做顺序读。正式测试在脚本所在的磁盘上写一次 
 
 ## 示范报告
 
-下面是 2026-12-02 00:38（上海时间）、Apple M5 Pro、mlx 0.32.5 上的一轮。汇总方式是预热 1 次、测量 5 次、去掉最大和最小后取均值。括号是这 5 次的最低和最高。
+下面是 2026-12-02 08:37（上海时间）、Apple M5 Pro、mlx 0.32.5 上的一轮。汇总方式是预热 1 次、测量 5 次、去掉最大和最小后取均值（W8A8 额外多几次 kernel 预热）。括号是这 5 次的最低和最高。
 
 ```text
 算力 bench
@@ -124,44 +127,47 @@ mlx         0.32.5
 汇总        预热 1 次，测量 5 次，去掉最大和最小后取均值
 
 半精度 fp16 矩阵
-  最佳 31.02 TFLOPS  形状 6144x6144x6144  (30.96–31.10)
+  最佳 31.00 TFLOPS  形状 6144x6144x6144
 
 bf16 矩阵
-  最佳 31.04 TFLOPS  形状 6144x6144x6144  (30.98–31.09)
+  最佳 30.81 TFLOPS  形状 8192x8192x8192
 
 int8 量化矩阵乘（激活 fp16，affine，1 MAC = 2 op）
-  最佳 32.17 TOPS  gs=64  形状 8192x8192x8192
+  最佳 32.24 TOPS  gs=128  形状 8192x8192x8192
 
 int4 量化矩阵乘（激活 fp16，affine，1 MAC = 2 op）
-  最佳 31.98 TOPS  gs=64  形状 8192x8192x8192
+  最佳 31.89 TOPS  gs=64  形状 8192x8192x8192
+
+W8A8 原生整数矩阵乘（INT8×INT8→INT32，无反量化，1 MAC = 2 op）
+  最佳 51.77 TOPS  形状 4096x4096x4096  (50.93–52.54)
 
 主存带宽  工作集 1 GiB，GB/s = 1e9 字节/秒
-  单向读  mx.sum             280.1 GB/s  (268.7–288.0)  ←
-  单向写  float4 store       222.5 GB/s  (211.1–230.2)  ←
-  双向   x + scalar         268.0 GB/s  (265.3–270.1)  ←
+  单向读  mx.sum             274.7 GB/s  (261.1–284.7)  ←
+  单向写  float4 store       227.9 GB/s  (221.5–228.7)  ←
+  双向   x + scalar         268.5 GB/s  (264.7–271.2)  ←
 
 SSD → 内存  顺序读 0.25 GiB，绕过页缓存
   只写入一次 0.25 GiB，随后读 6 次（预热 1 次，测量 5 次）
   磁盘        APPLE SSD AP1024Z，Apple Fabric，内置，固态
-  读取            6.4 GB/s  (3.3–9.8)
+  读取            9.7 GB/s  (3.2–9.7)
 
 向量流式  fp16，元素数 536870912
-  reduce_sum       full          139.2 Gop/s    278.5 GB/s
-  reduce_max       full          138.1 Gop/s    276.3 GB/s
-  exp              full           67.3 Gop/s    269.2 GB/s
-  cast_fp16_fp32   full           41.0 Gop/s    246.3 GB/s
-  div              full           44.1 Gop/s    264.6 GB/s
-  reciprocal       full           66.5 Gop/s    266.1 GB/s
+  reduce_sum       full          139.7 Gop/s    279.4 GB/s
+  reduce_max       full          138.6 Gop/s    277.1 GB/s
+  exp              full           67.5 Gop/s    269.9 GB/s
+  cast_fp16_fp32   full           41.1 Gop/s    246.6 GB/s
+  div              full           45.4 Gop/s    272.5 GB/s
+  reciprocal       full           67.2 Gop/s    268.6 GB/s
 
 向量寄存器算力
-  exp              1918.3 Gop/s
-  div              1424.9 Gop/s
-  reciprocal       2069.8 Gop/s
-  reduce_sum       4372.4 Gop/s
-  reduce_max       1324.6 Gop/s
-  cast_fp16_fp32   2349.8 Gop/s
+  exp              1917.5 Gop/s
+  div              1419.0 Gop/s
+  reciprocal       2063.5 Gop/s
+  reduce_sum       4365.5 Gop/s
+  reduce_max       1319.7 Gop/s
+  cast_fp16_fp32   2345.5 Gop/s
 
 停止原因    全部完成
 ```
 
-真实终端输出还会逐行列出每种 int group、每种带宽写法和寄存器线程数。上表只留了正式成绩里要抄走的那几行。JSON 里有每一次重复的原始秒数。
+真实终端输出还会逐行列出每种 int group、W8A8 各形状、每种带宽写法和寄存器线程数。上表只留了正式成绩里要抄走的那几行。JSON 里有每一次重复的原始秒数。

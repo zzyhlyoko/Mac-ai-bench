@@ -7,6 +7,10 @@ Counting
 - int8 / int4: MLX affine weight-only quantized matmul. Activations stay
   fp16. The same 2 * M * N * K count. This is the quantized GEMM's achieved
   rate, including dequantization inside the kernel.
+- w8a8: native INT8×INT8→INT32 TensorOps (Metal 4 / M5+). Both operands are
+  int8; the accumulator is int32; there is no mid-path dequant. Same
+  2 * M * N * K count. Timed with GPU command-buffer timestamps via
+  native_int_gemm_bench.mm. Skipped on chips without the kernel path.
 - Bandwidth: GPU kernels on unified memory. There is no separate VRAM copy.
   Read counts bytes loaded, write counts bytes stored, both-directions
   counts loads plus stores. GB/s uses 1e9 bytes.
@@ -51,6 +55,9 @@ GB = 1_000_000_000
 GIB = 1024**3
 HERE = Path(__file__).resolve().parent
 RESULT_PATH = HERE / "results" / "compute_bench.json"
+W8A8_METAL = HERE / "kernels" / "w8a8_int32.metal"
+W8A8_SOURCE = HERE / "native_int_gemm_bench.mm"
+W8A8_BINARY = HERE / ".cache" / "native_int_gemm_bench"
 
 
 def median(values):
@@ -450,6 +457,88 @@ def quant_case(bits, group, m, n, k, warmup, repeats):
     }
     release()
     return row
+
+
+def apple_chip_generation():
+    """Return Apple Silicon generation number (5 for M5), or 0 if unknown."""
+    try:
+        brand = sysctl("machdep.cpu.brand_string")
+    except subprocess.CalledProcessError:
+        return 0
+    import re
+
+    match = re.match(r"Apple M(\d+)", brand)
+    return int(match.group(1)) if match else 0
+
+
+def ensure_w8a8_binary():
+    """Compile native_int_gemm_bench.mm if missing or stale. Return path or None."""
+    if not W8A8_SOURCE.is_file() or not W8A8_METAL.is_file():
+        return None
+    W8A8_BINARY.parent.mkdir(parents=True, exist_ok=True)
+    need = True
+    if W8A8_BINARY.is_file():
+        bin_mtime = W8A8_BINARY.stat().st_mtime
+        need = bin_mtime < W8A8_SOURCE.stat().st_mtime
+    if not need:
+        return W8A8_BINARY
+    cmd = [
+        "clang++",
+        "-std=c++17",
+        "-O3",
+        "-fobjc-arc",
+        "-framework",
+        "Metal",
+        "-framework",
+        "Foundation",
+        str(W8A8_SOURCE),
+        "-o",
+        str(W8A8_BINARY),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        detail = ""
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail = (exc.stderr or exc.stdout or "").strip()
+        raise RuntimeError(f"failed to build W8A8 bench binary: {detail or exc}") from exc
+    return W8A8_BINARY
+
+
+def w8a8_supported():
+    """True when this Mac can run the native INT8 TensorOps path."""
+    if apple_chip_generation() < 5:
+        return False
+    if not W8A8_SOURCE.is_file() or not W8A8_METAL.is_file():
+        return False
+    return True
+
+
+def w8a8_cases(shapes, warmup, repeats):
+    """Run native W8A8 INT8×INT8→INT32 GEMM via the Metal helper binary."""
+    binary = ensure_w8a8_binary()
+    if binary is None:
+        raise RuntimeError("W8A8 sources missing")
+    # Metal library compile + first dispatch need a few warmups beyond MLX GEMM.
+    w8_warmup = max(int(warmup), 5)
+    cmd = [
+        str(binary),
+        "--metal",
+        str(W8A8_METAL),
+        "--json",
+        "--warmup",
+        str(w8_warmup),
+        "--repeats",
+        str(repeats),
+    ]
+    for m, n, k in shapes:
+        cmd.extend(["--shape", f"{m},{n},{k}"])
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    payload = json.loads(proc.stdout)
+    rows = payload.get("rows") or []
+    if not rows:
+        raise RuntimeError("W8A8 bench returned no rows")
+    return rows
 
 
 def thread_list(nbytes, quick):
@@ -940,6 +1029,27 @@ def print_report(payload):
         )
         print(flush=True)
 
+    w8 = payload.get("w8a8") or []
+    w8_status = payload.get("w8a8_status") or ""
+    print("W8A8 原生整数矩阵乘（INT8×INT8→INT32，无反量化，1 MAC = 2 op）", flush=True)
+    if not w8:
+        print(f"  跳过  {w8_status or '不可用'}", flush=True)
+        print(flush=True)
+    else:
+        for row in w8:
+            print(
+                f"  {row['m']}x{row['n']}x{row['k']:<6} "
+                f"{row['seconds'] * 1e3:8.2f} ms  {row['tflops']:7.2f} TOPS"
+                f"  ({row['tflops_min']:.2f}–{row['tflops_max']:.2f})",
+                flush=True,
+            )
+        best = payload["w8a8_best"]
+        print(
+            f"  最佳 {best['tflops']:.2f} TOPS  形状 {best['m']}x{best['n']}x{best['k']}",
+            flush=True,
+        )
+        print(flush=True)
+
     print(
         f"主存带宽  工作集 {fmt_bytes(payload['bandwidth_bytes'])}，GB/s = 1e9 字节/秒",
         flush=True,
@@ -1080,6 +1190,32 @@ def main():
                     flush=True,
                 )
 
+    w8a8_rows = []
+    w8a8_status = "全部完成"
+    print("w8a8", flush=True)
+    if not w8a8_supported():
+        chip = apple_chip_generation()
+        if chip and chip < 5:
+            w8a8_status = f"需要 Apple M5+（当前 M{chip}）"
+        elif not W8A8_SOURCE.is_file() or not W8A8_METAL.is_file():
+            w8a8_status = "缺少 native_int_gemm_bench.mm 或 kernels/w8a8_int32.metal"
+        else:
+            w8a8_status = "本机不支持原生 W8A8 TensorOps 路径"
+        print(f"  跳过  {w8a8_status}", flush=True)
+    else:
+        try:
+            w8a8_rows = w8a8_cases(shapes, warmup, repeats)
+            for row in w8a8_rows:
+                print(
+                    f"  {row['m']}x{row['n']}x{row['k']} "
+                    f"{row['seconds'] * 1e3:.2f} ms {row['tflops']:.2f} TOPS",
+                    flush=True,
+                )
+        except (RuntimeError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+            w8a8_status = f"运行失败：{exc}"
+            print(f"  失败  {w8a8_status}", flush=True)
+            w8a8_rows = []
+
     print("带宽", flush=True)
     bandwidth_rows = bandwidth(nbytes, warmup, repeats, args.quick)
     ssd_bytes = 32 * 1024 * 1024 if args.quick else SSD_BYTES
@@ -1106,6 +1242,11 @@ def main():
         "int8_best": max(int_rows[8], key=lambda row: row["tflops"]),
         "int4": int_rows[4],
         "int4_best": max(int_rows[4], key=lambda row: row["tflops"]),
+        "w8a8": w8a8_rows,
+        "w8a8_best": (
+            max(w8a8_rows, key=lambda row: row["tflops"]) if w8a8_rows else None
+        ),
+        "w8a8_status": w8a8_status,
         "bandwidth_bytes": nbytes,
         "bandwidth": bandwidth_rows,
         "bandwidth_best": best_by_kind(bandwidth_rows),
