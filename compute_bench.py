@@ -23,6 +23,10 @@ Counting
 - Vector streaming rate: one pass over a large array. Reductions and casts
   are usually limited by memory. Exp, div and reciprocal streaming rates are
   reported next to the register rates.
+- Depthwise Conv1d: MLX's depthwise_conv_1d kernel, not implicit GEMM.
+  One thread per output, kernel_size scalar FMAs accumulated in float.
+  Ops = 2 * layers * channels * kernel * outputs. The Gop/s figure is that
+  count over wall time; it is not a matrix-unit rate.
 
 Run from any working directory. See README.md next to this file.
 
@@ -971,6 +975,243 @@ def ssd_to_memory(nbytes, warmup, repeats, directory):
     }
 
 
+def depthwise_conv_case(
+    channels, kernel, length_in, layers, dtype, warmup, repeats, batch=1
+):
+    """Time mx.conv1d on the fully-separable path (groups == channels).
+
+    MLX dispatches depthwise_conv_1d: one thread per output element, a
+    scalar float FMA loop of length `kernel`. This is not implicit GEMM.
+    """
+    length_out = length_in - kernel + 1
+    if length_out < 1:
+        raise RuntimeError("conv input shorter than the kernel")
+    weights = [
+        mx.random.uniform(shape=(channels, kernel, 1)).astype(dtype)
+        for _ in range(layers)
+    ]
+    inputs = [
+        mx.random.uniform(shape=(batch, length_in, channels)).astype(dtype)
+        for _ in range(layers)
+    ]
+    mx.eval(*weights, *inputs)
+
+    def run():
+        return [
+            mx.conv1d(x, w, stride=1, padding=0, dilation=1, groups=channels)
+            for x, w in zip(inputs, weights)
+        ]
+
+    samples = sync_samples(run, iters=1, warmup=warmup, repeats=repeats)
+    got = run()
+    mx.eval(*got)
+    if got[0].shape != (batch, length_out, channels):
+        raise RuntimeError(f"depthwise conv shape {got[0].shape}")
+    if not bool(mx.all(mx.isfinite(got[0])).item()):
+        raise RuntimeError("depthwise conv produced a non-finite value")
+    macs = layers * batch * channels * kernel * length_out
+    flops = OPS_PER_MAC * macs
+    elem_bytes = 2 if dtype in (mx.float16, mx.bfloat16) else 4
+    # Unique traffic: each input, weight and output element once. The kernel
+    # reloads the window for every output, so issued loads are larger when
+    # many outputs share inputs; those extra loads hit cache.
+    nbytes = layers * (
+        batch * (length_in + length_out) * channels + kernel * channels
+    ) * elem_bytes
+    issued = (
+        layers * batch * length_out * channels * (kernel + kernel + 1) * elem_bytes
+    )
+    gops = [flops / t / 1e9 for t in samples]
+    gbps = [nbytes / t / GB for t in samples]
+    row = {
+        "kernel": "depthwise_conv_1d",
+        "dtype": str(dtype).split(".")[-1],
+        "channels": channels,
+        "kernel_size": kernel,
+        "length_in": length_in,
+        "length_out": length_out,
+        "batch": batch,
+        "layers": layers,
+        "groups": channels,
+        "seconds": trimmed_mean(samples),
+        "seconds_min": min(samples),
+        "seconds_max": max(samples),
+        "gops": trimmed_mean(gops),
+        "gops_min": min(gops),
+        "gops_max": max(gops),
+        "gbps": trimmed_mean(gbps),
+        "gbps_min": min(gbps),
+        "gbps_max": max(gbps),
+        "ops": flops,
+        "bytes": nbytes,
+        "issued_bytes": issued,
+        "ops_per_mac": OPS_PER_MAC,
+    }
+    release()
+    return row
+
+
+CONV_BYTE_CAP = 2 << 30
+
+
+def _conv_unique_bytes(dtype, channels, kernel, length_in, length_out, batch, layers):
+    elem = 2 if dtype in (mx.float16, mx.bfloat16) else 4
+    return layers * (
+        batch * (length_in + length_out) * channels + kernel * channels
+    ) * elem
+
+
+def depthwise_conv_sweep(warmup, repeats, quick):
+    """Sweep depthwise_conv_1d shapes and keep the fastest Gop/s.
+
+    The first wave varies channels and output length at kernel 4. Later waves
+    vary kernel size, then batch and dtype around the fastest shape. A shape
+    over 2 GiB is shrunk or skipped.
+    """
+    seen = set()
+    plans = []
+
+    def add(dtype, channels, kernel, length_out, batch=1, layers=1):
+        length_in = length_out + kernel - 1
+        if length_out < 1 or channels < 1 or batch < 1:
+            return
+        nbytes = _conv_unique_bytes(
+            dtype, channels, kernel, length_in, length_out, batch, layers
+        )
+        if nbytes > CONV_BYTE_CAP:
+            return
+        key = (str(dtype), channels, kernel, length_out, batch, layers)
+        if key in seen:
+            return
+        seen.add(key)
+        plans.append((dtype, channels, kernel, length_in, layers, batch))
+
+    if quick:
+        add(mx.bfloat16, 8192, 4, 1)
+        add(mx.bfloat16, 8192, 4, 1024)
+    else:
+        add(mx.bfloat16, 8192, 4, 1, layers=1)
+        add(mx.bfloat16, 8192, 4, 1, layers=30)
+        for channels in (1024, 4096, 8192, 16384, 32768):
+            for length_out in (128, 512, 2048, 8192, 32768):
+                add(mx.bfloat16, channels, 4, length_out)
+
+    rows = []
+
+    def measure(plan):
+        dtype, channels, kernel, length_in, layers, batch = plan
+        row = depthwise_conv_case(
+            channels,
+            kernel,
+            length_in,
+            layers,
+            dtype,
+            warmup,
+            repeats,
+            batch=batch,
+        )
+        rows.append(row)
+        print(
+            f"  {row['dtype']:8} B={batch:<3} C={channels:<5} K={kernel:<3} "
+            f"Tout={row['length_out']:<5} 层={layers:<2} "
+            f"{row['seconds'] * 1e3:8.3f} ms {row['gops']:8.1f} Gop/s "
+            f"{row['gbps']:7.1f} GB/s",
+            flush=True,
+        )
+        return row
+
+    print("深度可分离 Conv1d  扫形状", flush=True)
+    for plan in plans:
+        measure(plan)
+    if quick or not rows:
+        return rows
+
+    def pending():
+        done = {
+            (
+                row["dtype"],
+                row["channels"],
+                row["kernel_size"],
+                row["length_in"],
+                row["layers"],
+                row["batch"],
+            )
+            for row in rows
+        }
+        for plan in plans:
+            dtype, channels, kernel, length_in, layers, batch = plan
+            key = (
+                str(dtype).split(".")[-1],
+                channels,
+                kernel,
+                length_in,
+                layers,
+                batch,
+            )
+            if key not in done:
+                yield plan
+
+    def fit_length(dtype, channels, kernel, length_out, batch):
+        tout = length_out
+        while tout >= 128:
+            length_in = tout + kernel - 1
+            nbytes = _conv_unique_bytes(
+                dtype, channels, kernel, length_in, tout, batch, 1
+            )
+            if nbytes <= CONV_BYTE_CAP:
+                return tout
+            tout //= 2
+        return None
+
+    base = max(rows, key=lambda row: row["gops"])
+    channels = base["channels"]
+    length_out = base["length_out"]
+    print(
+        f"  围绕 C={channels} Tout={length_out} 扫核长",
+        flush=True,
+    )
+    for kernel in (1, 8, 12, 16, 20, 24, 32, 64):
+        add(mx.bfloat16, channels, kernel, length_out)
+    for plan in pending():
+        measure(plan)
+
+    peaked = max(rows, key=lambda row: row["gops"])
+    print(
+        f"  围绕 C={peaked['channels']} K={peaked['kernel_size']} "
+        f"Tout={peaked['length_out']} 扫 batch 和 dtype",
+        flush=True,
+    )
+    for batch in (2, 4, 8, 16):
+        tout = fit_length(
+            mx.bfloat16,
+            peaked["channels"],
+            peaked["kernel_size"],
+            peaked["length_out"],
+            batch,
+        )
+        if tout is not None:
+            add(
+                mx.bfloat16,
+                peaked["channels"],
+                peaked["kernel_size"],
+                tout,
+                batch=batch,
+            )
+    for dtype in (mx.float16, mx.float32):
+        tout = fit_length(
+            dtype,
+            peaked["channels"],
+            peaked["kernel_size"],
+            peaked["length_out"],
+            1,
+        )
+        if tout is not None:
+            add(dtype, peaked["channels"], peaked["kernel_size"], tout)
+    for plan in pending():
+        measure(plan)
+    return rows
+
+
 def fmt_bytes(n):
     if n >= GIB and n % GIB == 0:
         return f"{n // GIB} GiB"
@@ -1096,6 +1337,38 @@ def print_report(payload):
         f"  ({ssd['gbps_min']:.1f}–{ssd['gbps_max']:.1f})",
         flush=True,
     )
+    print(flush=True)
+
+    print(
+        "深度可分离 Conv1d  MLX depthwise_conv_1d，不是矩阵乘",
+        flush=True,
+    )
+    print(
+        "  每个输出一个线程，核长次标量乘加，累加在 float。"
+        "op = 2 × 批 × 层 × 通道 × 核长 × 输出长度。"
+        "GB/s 按输入、权重、输出各计一次。箭头是扫到的最高 Gop/s。",
+        flush=True,
+    )
+    conv_best = payload.get("depthwise_conv_best")
+    for row in payload["depthwise_conv"]:
+        mark = "  ←" if row is conv_best else ""
+        print(
+            f"  {row['dtype']:8} B={row['batch']:<3} C={row['channels']:<5} "
+            f"K={row['kernel_size']:<3} Tout={row['length_out']:<5} "
+            f"层={row['layers']:<2} "
+            f"{row['seconds'] * 1e3:8.3f} ms  {row['gops']:8.1f} Gop/s"
+            f"  {row['gbps']:7.1f} GB/s"
+            f"  ({row['gops_min']:.1f}–{row['gops_max']:.1f}){mark}",
+            flush=True,
+        )
+    if conv_best is not None:
+        print(
+            f"  最高 {conv_best['gops']:.1f} Gop/s  "
+            f"{conv_best['dtype']} B={conv_best['batch']} "
+            f"C={conv_best['channels']} K={conv_best['kernel_size']} "
+            f"Tout={conv_best['length_out']} 层={conv_best['layers']}",
+            flush=True,
+        )
     print(flush=True)
 
     print(f"向量流式  fp16，元素数 {payload['stream_elements']}", flush=True)
@@ -1225,6 +1498,7 @@ def main():
         f"  {ssd_row['gbps']:.1f} GB/s  写入一次 {fmt_bytes(ssd_row['bytes_written'])}",
         flush=True,
     )
+    conv_rows = depthwise_conv_sweep(warmup, repeats, args.quick)
     print("向量流式", flush=True)
     stream_rows = streaming_vector(stream_n, warmup, repeats)
     print("向量寄存器", flush=True)
@@ -1251,6 +1525,10 @@ def main():
         "bandwidth": bandwidth_rows,
         "bandwidth_best": best_by_kind(bandwidth_rows),
         "ssd_to_memory": ssd_row,
+        "depthwise_conv": conv_rows,
+        "depthwise_conv_best": (
+            max(conv_rows, key=lambda row: row["gops"]) if conv_rows else None
+        ),
         "stream_elements": stream_n,
         "stream": stream_rows,
         "register": register_rows,
