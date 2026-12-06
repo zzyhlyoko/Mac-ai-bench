@@ -3,7 +3,7 @@
 - 报告生成：2026-12-06T19:28:47+08:00
 - 稳态套件：`ops_suite.json`（2026-12-06T18:10:48+08:00，252 行）
 - 极限扫参：`ops_peaks.json`
-- 可疑项复测：`ops_reaudit_suspects.json`
+- 可疑项复测：`results/ops_reaudit_suspects.json`（本地生成，不入库）
 
 ## 口径要点
 
