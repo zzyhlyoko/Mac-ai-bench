@@ -3,23 +3,25 @@
 用 MLX 在 Apple 芯片的 Mac 上测这些项目：
 
 1. fp16 和 bf16 的矩阵乘算力
-2. int8、int4 权重量化矩阵乘的算力（激活仍是 fp16，kernel 内反量化）
+2. int8、int4 权重量化矩阵乘的算力（激活仍是 fp16，kernel 内反量化；W4A16）
 3. W8A8 原生整数矩阵乘算力（INT8×INT8→INT32，中间不反量化；需 Apple M5+ / Metal 4）
 4. GPU 读写统一内存的带宽：单向读、单向写、双向
 5. SSD 到内存的顺序读带宽
-6. 向量运算：reduce sum、reduce max、exp、fp16→fp32 cast、div、reciprocal
-7. 深度可分离 Conv1d：MLX 的 `depthwise_conv_1d`，不是矩阵乘
+6. 深度可分离 Conv1d：`depthwise_conv_1d`
+7. **Kirin 对齐算子套件**（向量寄存器 / 流式、融合、布局与生成端、GEMM+向量混合负载）
+
+`W4A4` 在 MLX 无原生路径，结果里标记为 `unsupported`（不编造成绩）。
 
 每次报告都带 CPU 型号、CPU 核配置和 GPU 核数。这些从本机 `sysctl` 和 `system_profiler` 读取，不写死某一块芯片。
 
-只需要这一个脚本：`compute_bench.py`。它不下载模型，也不依赖本仓库的其它文件。把 `compute_bench.py` 和本说明一起拷走即可。
+入口是 `compute_bench.py`，Kirin 套件在同目录 `ops/`。拷走时请带上整个 `bench/`（含 `ops/`、可选 `kernels/`）。
 
 已在下面这台机器上跑通：
 
 - Apple M5 Pro，64 GiB 统一内存，GPU `applegpu_g17s`
 - macOS
 - Python 3.12.10
-- mlx 0.32.4
+- mlx 0.32.5
 
 ## 环境
 
@@ -56,29 +58,57 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
 
 ## 运行
 
-在放着 `compute_bench.py` 的目录里，用上面那个装好 mlx 的 Python：
+本仓默认解释器：`/Users/huawei/PyEnvs/EnvMlx/bin/python`（见仓库根 `AGENTS.md`）。在 `bench/` 目录下：
 
 ```bash
+cd bench
 python compute_bench.py
 ```
 
-也可以从别的目录运行，结果文件仍然写到脚本旁边：
-
-```bash
-python /path/to/compute_bench.py
-```
-
-正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、W8A8（M5+）、内存带宽、SSD 读带宽、向量流式和向量寄存器，最后在终端打出报告，并写入 `results/compute_bench.json`。换输出位置：
-
-```bash
-python compute_bench.py --output /path/to/result.json
-```
-
-先确认环境能跑通：
+正式测试大约一两分钟。它会依次测 fp16、bf16、int8、int4、W8A8（M5+）、内存带宽、SSD、旧版向量流式/寄存器、深度可分离 Conv，并写入 `results/compute_bench.json`。
 
 ```bash
 python compute_bench.py --quick
+python compute_bench.py --bandwidth-only --output results/compute_bench_bw.json
+python compute_bench.py --output /path/to/result.json
 ```
+
+### Kirin 对齐算子套件（`--ops-only`）
+
+```bash
+# 全量稳态（约 2 分钟）
+python compute_bench.py --ops-only --suite all --ops-output results/ops_suite.json
+
+# 冒烟
+python compute_bench.py --ops-only --quick --suite all
+
+# 分套件：vector | vector_register | vector_stream | fused | layout | mixed | legacy
+python compute_bench.py --ops-only --suite vector_register --suite fused
+
+# 默认会把摘要同步进 results/compute_bench.json（可用 --no-sync-compute-bench 关掉）
+```
+
+极限扫参（更宽 threads / batch / 形状）：
+
+```bash
+python -m ops.explore_peaks --suite all --output results/ops_peaks.json
+# 或分套件：register | stream | fused | layout | mixed
+```
+
+可疑 GB/s 复核（transpose 物化、RMSNorm/广播/gather 字节口径）：
+
+```bash
+python -m ops.reaudit_suspects
+```
+
+成绩与文字报告：
+
+| 文件 | 内容 |
+| --- | --- |
+| `results/ops_suite.json` | 正式稳态套件 |
+| `results/ops_peaks.json` | 极限扫参汇总 |
+| `results/ops_reaudit_suspects.json` | 可疑项复测 |
+| `OPS_REPORT.md` | 可读报告（峰值表 + 口径修正） |
 
 `--quick` 只跑 4096³、一个量化 group、64 MiB 带宽和较少的重复。它用来看脚本能不能结束。64 MiB 可能落在缓存里，带宽和算力都不要拿这档当成绩。
 
